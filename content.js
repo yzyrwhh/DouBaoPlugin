@@ -7,33 +7,32 @@
     const CONFIG = {
         SIDEBAR_WIDTH: 220,           // 侧边栏宽度
         MAX_TITLE_LENGTH: 25,         // 标题最大长度
-        DEBOUNCE_DELAY: 1000,         // 防抖延迟（毫秒）- 增加到1秒降低CPU占用
         STORAGE_KEY: 'doubao_conversations', // 存储键名
-        OBSERVE_CONFIG: {             // MutationObserver配置 - 优化性能
-            childList: true,
-            subtree: false,           // 关闭子树监听，大幅降低开销
-            characterData: false      // 关闭文本变化监听
-        }
+        OBSERVER_DEBOUNCE: 600,       // Observer防抖(ms)
+        SCAN_INTERVAL: 5000,          // 被动周期扫描间隔(ms)
+        SEARCH_DEBOUNCE: 300,         // 搜索防抖(ms)
+        INIT_SCAN_DELAY: 1500         // 初始化扫描延迟(ms)
     };
 
     // ==================== 状态管理 ====================
     let conversations = [];           // 对话列表
     let sidebarVisible = true;        // 侧边栏可见性
     let observer = null;              // DOM观察器
-    let debounceTimer = null;         // 防抖定时器
+    let scanTimer = null;             // 周期扫描定时器
     let currentUrl = '';              // 当前页面URL
-    let isLoadingMessages = false;    // 是否正在加载消息
     let sidebarScrollTop = 0;         // 侧边栏滚动位置
+    const elementMap = new WeakMap(); // DOM元素弱引用，避免内存泄漏
 
     // ==================== 工具函数 ====================
     
     /**
-     * 防抖函数
+     * 防抖函数（闭包持有独立定时器）
      */
     function debounce(func, delay) {
+        let timer = null;
         return function(...args) {
-            clearTimeout(debounceTimer);
-            debounceTimer = setTimeout(() => func.apply(this, args), delay);
+            clearTimeout(timer);
+            timer = setTimeout(() => func.apply(this, args), delay);
         };
     }
 
@@ -61,11 +60,11 @@
         const date = new Date(timestamp);
         const now = new Date();
         const diff = now - date;
-        
+
         if (diff < 60000) return '刚刚';
         if (diff < 3600000) return Math.floor(diff / 60000) + '分钟前';
         if (diff < 86400000) return Math.floor(diff / 3600000) + '小时前';
-        
+
         return `${date.getMonth() + 1}/${date.getDate()} ${date.getHours()}:${String(date.getMinutes()).padStart(2, '0')}`;
     }
 
@@ -104,25 +103,6 @@
         } catch (e) {
             console.error('加载对话失败:', e);
             conversations = [];
-        }
-    }
-
-    /**
-     * 检测URL变化，切换对话时清空数据
-     */
-    function checkUrlChange() {
-        const newUrl = window.location.href;
-        if (newUrl !== currentUrl && currentUrl !== '') {
-            console.log('[豆包导航] 检测到页面切换，清空旧数据');
-            conversations = [];
-            currentUrl = newUrl;
-            
-            // 切换对话后，等待页面渲染完成再重新扫描
-            setTimeout(() => {
-                loadAllMessages();
-            }, 300);
-        } else if (currentUrl === '') {
-            currentUrl = newUrl;
         }
     }
 
@@ -301,76 +281,41 @@
         });
 
         updateCount(filtered.length);
-        
-        // 监听侧边栏滚动
+
+        // 记录侧边栏滚动位置
         contentEl.onscroll = () => {
             sidebarScrollTop = contentEl.scrollTop;
-            
-            // 滚动到顶部时，触发页面加载
-            if (contentEl.scrollTop < 50 && !isLoadingMessages) {
-                loadAllMessages();
-            }
         };
     }
 
+    // ==================== 扫描策略 ====================
+
     /**
-     * 加载所有历史消息（滚动页面到顶部触发懒加载）
+     * 启动被动周期扫描（兜底捕获懒加载的消息）
      */
-    async function loadAllMessages() {
-        if (isLoadingMessages) return;
-        isLoadingMessages = true;
-        
-        console.log('[豆包导航] 开始加载历史消息...');
-        
-        // 寻找聊天滚动容器，尝试多种可能的选择器
-        const selectors = [
-            '[class*="scrollable"]',
-            '[class*="message-list"]',
-            'main',
-            '.flex-col'
-        ];
-        
-        let scrollContainer = null;
-        for (const sel of selectors) {
-            const el = document.querySelector(sel);
-            if (el && el.scrollHeight > el.clientHeight) {
-                scrollContainer = el;
-                break;
-            }
-        }
-        
-        if (!scrollContainer) {
-            console.warn('[豆包导航] 未找到滚动容器，跳过全量加载');
-            isLoadingMessages = false;
-            scanConversations(); // 即使没找到容器也尝试扫描当前可见的
-            return;
-        }
-        
-        console.log('[豆包导航] 找到滚动容器，滚动到顶部...');
-        const originalScrollTop = scrollContainer.scrollTop;
-        scrollContainer.scrollTop = 0;
-        
-        // 等待加载完成（增加等待时间到3秒，确保网络请求完成）
-        await new Promise(resolve => setTimeout(resolve, 3000));
-        
-        console.log('[豆包导航] 等待结束，开始扫描...');
-        scanConversations();
-        
-        // 恢复原滚动位置
-        setTimeout(() => {
-            scrollContainer.scrollTop = originalScrollTop;
-            isLoadingMessages = false;
-            console.log('[豆包导航] 历史消息加载完成，已恢复滚动位置');
-        }, 500);
+    function startPeriodicScan() {
+        scanTimer = setInterval(() => {
+            if (!document.hidden) scanConversations();
+        }, CONFIG.SCAN_INTERVAL);
     }
 
     /**
-     * HTML转义
+     * 查找聊天主容器
+     */
+    function findChatContainer() {
+        return document.querySelector('main[data-container-name="main"]') ||
+               document.querySelector('main') || null;
+    }
+
+    /**
+     * HTML转义（纯字符串操作，避免创建 DOM 节点）
      */
     function escapeHtml(text) {
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
+        return text.replace(/&/g, '&amp;')
+                   .replace(/</g, '&lt;')
+                   .replace(/>/g, '&gt;')
+                   .replace(/"/g, '&quot;')
+                   .replace(/'/g, '&#39;');
     }
 
     /**
@@ -455,14 +400,17 @@
     }
 
     /**
-     * 导航到指定对话
+     * 导航到指定对话（通过 WeakMap 获取 DOM 引用）
      */
     function navigateToConversation(id) {
         const conv = conversations.find(c => c.id === id);
-        if (!conv || !conv.element) return;
+        if (!conv) return;
 
-        scrollToElement(conv.element);
-        
+        const element = elementMap.get(conv);
+        if (!element) return;
+
+        scrollToElement(element);
+
         // 在侧边栏中高亮当前项
         document.querySelectorAll('.conversation-item').forEach(item => {
             item.classList.remove('active');
@@ -473,116 +421,113 @@
     }
 
     // ==================== 对话捕获 ====================
-    
+
     /**
      * 扫描并捕获对话
      */
     function scanConversations() {
-        // 先检测URL是否变化
-        checkUrlChange();
-        
         const userMessages = findUserMessages();
-        
-        if (userMessages.length === 0) {
-            return;
-        }
 
-        // 清空旧数据，重新构建
+        if (userMessages.length === 0) return;
+
+        // 重建列表（querySelectorAll 返回文档顺序，无需 getBoundingClientRect 排序）
         const newConversations = [];
-        
+
         userMessages.forEach((msgEl) => {
             const text = extractConversationText(msgEl);
-            
+
             if (!text || text.length < 2) return;
 
-            // 使用消息ID作为唯一标识去重
             const messageId = msgEl.getAttribute('data-message-id') || `msg-${Date.now()}`;
-            
-            // 检查是否已存在
             const exists = newConversations.some(conv => conv.messageId === messageId);
             if (exists) return;
 
-            newConversations.push({
+            const conv = {
                 id: generateId(),
                 messageId: messageId,
                 title: truncateText(text, CONFIG.MAX_TITLE_LENGTH),
                 text: text,
-                timestamp: Date.now(),
-                element: msgEl,
-                top: msgEl.getBoundingClientRect().top  // 记录视觉位置
-            });
+                timestamp: Date.now()
+            };
+            elementMap.set(conv, msgEl);
+            newConversations.push(conv);
         });
 
-        // 核心改进：按视觉位置排序（top值越小越靠上）
-        newConversations.sort((a, b) => a.top - b.top);
-        
-        // 只有数量变化时才更新
+        // 只有数量变化时才更新 UI
         if (newConversations.length !== conversations.length) {
             conversations = newConversations;
             saveConversations();
             renderConversationList();
-            console.log(`[豆包导航] 更新对话列表，当前共有 ${conversations.length} 条`);
         }
     }
 
     /**
-     * 初始化DOM观察器
+     * URL 变化处理（SPA 路由切换时重置数据）
+     */
+    function handleUrlChange() {
+        const newUrl = window.location.href;
+        if (newUrl !== currentUrl && currentUrl !== '') {
+            conversations = [];
+            currentUrl = newUrl;
+            setTimeout(scanConversations, CONFIG.INIT_SCAN_DELAY);
+        } else if (currentUrl === '') {
+            currentUrl = newUrl;
+        }
+    }
+
+    /**
+     * 初始化DOM观察器（精准观察聊天容器 + 防抖）
      */
     function initObserver() {
-        // 观察整个文档变化
-        observer = new MutationObserver(() => {
-            // 检测 URL 变化（针对单页应用 SPA）
-            const currentHref = window.location.href;
-            if (currentHref !== currentUrl) {
-                checkUrlChange();
-            }
-            
-            scanConversations();
-        });
+        const target = findChatContainer() || document.body;
 
-        observer.observe(document.body, CONFIG.OBSERVE_CONFIG);
-        
-        // 额外监听 history API 变化（部分网站使用 pushState 切换路由）
+        observer = new MutationObserver(debounce(() => {
+            // 如果当前观察的是 body 但已找到聊天容器，则切换为精准观察
+            if (target === document.body) {
+                const chatContainer = findChatContainer();
+                if (chatContainer) {
+                    observer.disconnect();
+                    observer.observe(chatContainer, { childList: true, subtree: true });
+                    return;
+                }
+            }
+            scanConversations();
+        }, CONFIG.OBSERVER_DEBOUNCE));
+
+        observer.observe(target, { childList: true, subtree: true });
+
+        // 监听 history API 变化（SPA pushState 路由）
         const originalPushState = history.pushState;
         history.pushState = function() {
             originalPushState.apply(this, arguments);
-            checkUrlChange();
+            handleUrlChange();
         };
-        
-        window.addEventListener('popstate', () => {
-            checkUrlChange();
-        });
+        window.addEventListener('popstate', handleUrlChange);
     }
 
     // ==================== 初始化 ====================
-    
+
     /**
      * 初始化扩展
      */
     async function init() {
         console.log('[豆包导航] 扩展加载中...');
 
-        // 加载历史数据
         loadConversations();
-
-        // 创建UI
         createSidebar();
         createToggleButton();
-
-        // 渲染列表
         renderConversationList();
 
-        // 核心：等待页面加载并滚动到顶部，确保获取所有消息
-        await new Promise(resolve => setTimeout(resolve, 1500));
-        await loadAllMessages();
+        // 等待页面初始渲染，然后启动观察器并扫描
+        await new Promise(resolve => setTimeout(resolve, CONFIG.INIT_SCAN_DELAY));
 
-        // 启动观察器
         initObserver();
+        scanConversations();
+        startPeriodicScan();
 
         console.log('[豆包导航] 扩展加载完成');
     }
 
-    // 页面加载完成后初始化
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', init);
     } else {
